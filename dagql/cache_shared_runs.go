@@ -628,7 +628,7 @@ func (c *Cache) decideForeignWaiters(ctx context.Context, oc *ongoingCall, waite
 		if c.testBeforeForeignDecision != nil {
 			c.testBeforeForeignDecision(fw.sessionID)
 		}
-		hit, found, err := c.selectAndClaim(ctx, fw.sessionID, fw.req, fw.identity.recipe, fw.identity.self, fw.identity.inputs, fw.identity.inputRefs, nil)
+		hit, found, err := c.selectAndClaim(ctx, fw.sessionID, fw.req, fw.identity.recipe, fw.identity.self, fw.identity.inputs, fw.identity.inputRefs, nil, nil)
 		switch {
 		case err != nil:
 			fw.decision = foreignDecision{err: err}
@@ -636,8 +636,11 @@ func (c *Cache) decideForeignWaiters(ctx context.Context, oc *ongoingCall, waite
 			// The cache holds nothing the waiter's session may use.
 		default:
 			joined := hit.shared == oc.res
-			if joined {
+			if joined && !oc.readHit {
 				// The run's own result is not a hit: the waiter waited for it.
+				// A run that a read record answered ran nothing: its result is
+				// a hit for the waiters of other sessions as it is for those of
+				// its own (Cache.wait).
 				hit.res = Result[Typed]{shared: hit.shared}
 			}
 			fw.decision = foreignDecision{hit: hit, found: true, joined: joined}
@@ -731,8 +734,14 @@ func (c *Cache) finishForeignWait(ctx context.Context, sessionID string, resolve
 			ev.Adopted = oc.adopted
 			ev.AdoptedRemote = oc.adoptedRemote
 			ev.AdoptedMergedAtUnixNano = oc.adoptedMergedAt
+			ev.AdoptedMergedRoute = oc.adoptedRoute
 			ev.KeptOverRemote = oc.keptOverRemote
 			ev.KeptOverRemoteMergedAtUnixNano = oc.keptOverRemoteMergedAt
+			ev.KeptOverRemoteMergedRoute = oc.keptOverRemoteRoute
+			// What the shared call came to of the reads of its function is the
+			// waiter's too, not the cost of the work, which is the caller's that
+			// did it.
+			c.noteReadOutcome(ev, oc)
 		} else {
 			ev.Outcome = CacheOutcomeHit
 		}

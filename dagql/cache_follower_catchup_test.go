@@ -30,6 +30,11 @@ type catchUpWorld struct {
 	united int
 	// engines are the engines whose entries the leader holds.
 	engines []CacheID
+	// reader indexes read records in the leader, and now is the time of the
+	// last of them.
+	reader *readPersistTest
+	now    int64
+	plans  []*ReadPlan
 }
 
 // newCatchUpWorld makes a leader with some entries, saved, and a follower that
@@ -47,6 +52,14 @@ func newCatchUpWorld(t *testing.T) *catchUpWorld {
 // leads makes c, a writer of the store, the cache the changes are made to.
 func (w *catchUpWorld) leads(c *Cache) {
 	w.leader = c
+	w.reader = &readPersistTest{t: w.t, ctx: w.ctx, c: c}
+	w.plans = []*ReadPlan{
+		w.reader.plan(
+			readFileStep(ReadStepRef{Kind: ReadRefSlot}, "notes/a.md", readRecipeArg("recipe")),
+			readFileStep(ReadStepRef{Kind: ReadRefStep, Index: 0}, "notes/b.md"),
+		),
+		w.reader.plan(readLockStep),
+	}
 }
 
 // follow opens a follower of the store. A follower that has taken the store
@@ -191,6 +204,41 @@ func (w *catchUpWorld) keepCall(engine CacheID) uint64 {
 	return reply.Imported()[0].ResultID
 }
 
+// read indexes a record of what a function read, for an entry, of one of two
+// plans: those of a plan that a base has share its use, which the record
+// touches.
+func (w *catchUpWorld) read(i, n int) {
+	w.t.Helper()
+	w.leader.egraphMu.RLock()
+	target := w.leader.resultsByID[sharedResultID(w.roots[i%len(w.roots)])]
+	w.leader.egraphMu.RUnlock()
+	if target == nil {
+		return
+	}
+	w.now++
+	if n%2 == 0 {
+		w.leader.egraphMu.Lock()
+		_, _, err := w.leader.indexReadRecordLocked(ReadRecord{
+			BaseSelfDigest:   testDigest("fn-files"),
+			Plan:             w.plans[0],
+			NonRevInputEqIDs: w.reader.classesLocked([]string{"input-" + strconv.Itoa(n%3)}),
+			AnswerEqIDs:      w.reader.classesLocked([]string{"answer-a", "answer-" + strconv.Itoa(n%5)}),
+			OwnCall:          n%4 == 0,
+		}, target, w.now)
+		w.leader.egraphMu.Unlock()
+		require.NoError(w.t, err)
+		return
+	}
+	w.leader.egraphMu.Lock()
+	_, _, err := w.leader.indexReadRecordLocked(ReadRecord{
+		BaseSelfDigest: testDigest("fn-lock"),
+		Plan:           w.plans[1],
+		AnswerEqIDs:    w.reader.classesLocked([]string{"lock-" + strconv.Itoa(n%3)}),
+	}, target, w.now)
+	w.leader.egraphMu.Unlock()
+	require.NoError(w.t, err)
+}
+
 func (w *catchUpWorld) save() {
 	w.t.Helper()
 	require.NoError(w.t, w.leader.Checkpoint(w.ctx))
@@ -221,6 +269,21 @@ func TestAFollowerCatchesUpToWhatTheLeaderSaved(t *testing.T) {
 	w := newCatchUpWorld(t)
 
 	w.merge()
+	w.save()
+	w.catchUp()
+
+	w.read(0, 0)
+	w.read(1, 1)
+	w.save()
+	w.catchUp()
+
+	w.read(0, 2)
+	w.save()
+	w.catchUp()
+
+	// A plan used again by a record it has: the base's use of it is all that
+	// changes.
+	w.read(0, 0)
 	w.save()
 	w.catchUp()
 
@@ -327,7 +390,7 @@ func TestAFollowerThatCatchesUpHoldsWhatARestoreWould(t *testing.T) {
 			w.merge()
 			w.save()
 			for step := 0; step < 14; step++ {
-				switch n := rng.Intn(10); {
+				switch n := rng.Intn(12); {
 				case n < 3:
 					w.merge()
 				case n < 4:
@@ -338,6 +401,8 @@ func TestAFollowerThatCatchesUpHoldsWhatARestoreWould(t *testing.T) {
 					w.unite(rng.Intn(1<<10), rng.Intn(1<<10))
 				case n < 8:
 					w.prune(rng.Intn(1 << 10))
+				case n < 10:
+					w.read(rng.Intn(1<<10), rng.Intn(1<<10))
 				default:
 					w.teach()
 				}
@@ -363,31 +428,53 @@ func TestAFollowerThatCatchesUpHoldsWhatARestoreWould(t *testing.T) {
 	}
 }
 
-// A follower catches up to a call the Cloud keeps with an entry that the call
-// returned, as the leader adds it, and to the loss of it with its entry.
-func TestAFollowerCatchesUpToTheCallsTheCloudKeeps(t *testing.T) {
+// A follower catches up to the read records the Cloud keeps for an entry and
+// for a call that returned another entry, as the leader adds them, and to the
+// loss of them with their entry.
+func TestAFollowerCatchesUpToTheCallsAndReadRecordsTheCloudKeeps(t *testing.T) {
 	t.Parallel()
 	w := newCatchUpWorld(t)
-	w.merge()
+	h := newReadTransferTest(t)
+	ret := ReadReturn{Reusable: true, Rebind: true, Refs: []ReadStepRef{{Kind: ReadRefStep, Index: 0}}, Binding: []byte("where it goes")}
+	h.index(true, "one", func(rec *ReadRecord) { rec.Return = ret })
+	h.index(true, "two")
+	bundle := exportTestBundle(t, h.ctx, h.a, h.value)
+	number := keptReadsTestMerge(t, w.ctx, w.leader, bundle)
+	w.roots = append(w.roots, number)
 	w.save()
 	w.catchUp()
+	require.Len(t, keptReadsTestState(t, w.follower)[fmt.Sprint(number)], 2, "the follower keeps the records the entry came with")
 
-	called := w.keepCall("cache-call")
-	w.roots = append(w.roots, called)
+	// A call that returned another entry, with a record of its own.
+	calledNumber := w.keepCall("cache-call")
+	called := storedBundleTestEntry(w.leader, calledNumber)
+	foreign := bundle.Values[0].Reads[0]
+	foreign.Answers = [][]string{{readTransferAnswer("the call's")}}
+	w.leader.egraphMu.Lock()
+	require.True(t, w.leader.keepReturnedReadLocked(called, keptReadsTestPrepared(t, w.leader, foreign)))
+	w.leader.egraphMu.Unlock()
+	w.roots = append(w.roots, calledNumber)
 	w.save()
 	w.catchUp()
-	for _, c := range []*Cache{w.leader, w.follower} {
-		entry := storedBundleTestEntry(c, called)
-		require.NotNil(t, entry)
-		c.egraphMu.RLock()
-		require.NotEmpty(t, entry.keptCallsLocked(), "each keeps the call")
-		c.egraphMu.RUnlock()
-	}
+	require.Equal(t, keptReadsTestState(t, w.leader), keptReadsTestState(t, w.follower), "and those of the call")
+	require.Len(t, keptReadsTestState(t, w.follower)[fmt.Sprintf("%d/returned", calledNumber)], 1)
 
-	// The entry goes, with its call.
-	w.prune(len(w.roots) - 1)
+	// One more record of the first entry.
+	more := bundle.Values[0].Reads[0]
+	more.Answers = [][]string{{readTransferAnswer("one more")}}
+	w.leader.egraphMu.Lock()
+	require.True(t, w.leader.keepReadLocked(storedBundleTestEntryLocked(w.leader, number), keptReadsTestPrepared(t, w.leader, more)))
+	w.leader.egraphMu.Unlock()
 	w.save()
 	w.catchUp()
+	require.Equal(t, keptReadsTestState(t, w.leader), keptReadsTestState(t, w.follower))
+	require.Len(t, keptReadsTestState(t, w.follower)[fmt.Sprint(number)], 3)
+
+	// The first entry goes, with its records.
+	w.prune(len(w.roots) - 2)
+	w.save()
+	w.catchUp()
+	require.NotContains(t, keptReadsTestState(t, w.follower), fmt.Sprint(number))
 }
 
 // A store emptied of every entry has no write count a restore takes back, and

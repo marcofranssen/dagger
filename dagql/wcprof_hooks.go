@@ -268,6 +268,7 @@ func profLookupFacts(ctx context.Context, op *wcprof.Op, ev *CacheDecision, res 
 	case CacheOutcomeHit:
 		if ev.HitRemote {
 			fact(telemetryattrs.CacheHitRemoteAttr, profResultID(res))
+			wcprof.Fact(ctx, op.ID(), cacheFact(telemetryattrs.CacheHitRemoteAttr)+"."+ev.HitMergedRoute.String(), 0)
 		}
 	case CacheOutcomeExecuted:
 		for _, f := range []struct {
@@ -289,16 +290,60 @@ func profLookupFacts(ctx context.Context, op *wcprof.Op, ev *CacheDecision, res 
 				fact(f.attr, 0)
 			}
 		}
+		if ev.MissRemoteLookup != "" {
+			// what the miss did about asking the service for the call; the
+			// service's answer is a fact of its own (RecordRemoteLookupAnswer)
+			wcprof.Fact(ctx, op.ID(), cacheFact(telemetryattrs.CacheMissRemoteLookupAttr)+"."+ev.MissRemoteLookup, 0)
+		}
 	}
 	if (ev.Outcome == CacheOutcomeExecuted || ev.Outcome == CacheOutcomeJoined) && ev.Adopted {
 		fact(telemetryattrs.CacheAdoptedAttr, profResultID(res))
 		if ev.AdoptedRemote {
 			fact(telemetryattrs.CacheAdoptedRemoteAttr, profResultID(res))
+			wcprof.Fact(ctx, op.ID(), mergedRecordFact(telemetryattrs.CacheAdoptedRemoteAttr, ev.AdoptedMergedAtUnixNano, ev.LookupAtUnixNano, ev.AdoptedMergedRoute), 0)
 		}
 	}
 	if (ev.Outcome == CacheOutcomeExecuted || ev.Outcome == CacheOutcomeJoined) && ev.KeptOverRemote {
 		fact(telemetryattrs.CacheKeptOverRemoteAttr, profResultID(res))
+		wcprof.Fact(ctx, op.ID(), mergedRecordFact(telemetryattrs.CacheKeptOverRemoteAttr, ev.KeptOverRemoteMergedAtUnixNano, ev.LookupAtUnixNano, ev.KeptOverRemoteMergedRoute), 0)
 	}
+}
+
+// mergedRecordFact is the fact that tells, of the Cloud merge whose record a
+// call adopted or kept its value over, whether the merge committed before the
+// call's lookup, and by which route: attr's fact, then merged_before_lookup or
+// merged_after_lookup, or merged_unknown when either time is unknown (0), then
+// the route. A record that committed before the lookup was there to be found
+// and was not usable, and one that committed after was not there yet.
+func mergedRecordFact(attr string, mergedAtUnixNano, lookupAtUnixNano int64, route MergeRoute) string {
+	when := "merged_unknown"
+	switch {
+	case mergedAtUnixNano == 0 || lookupAtUnixNano == 0:
+	case mergedAtUnixNano <= lookupAtUnixNano:
+		when = "merged_before_lookup"
+	default:
+		when = "merged_after_lookup"
+	}
+	return cacheFact(attr) + "." + when + "." + route.String()
+}
+
+// RecordRemoteLookupAnswer records, as a fact of the call whose profile op is
+// opID, what the remote cache service answered for the lookup its miss queued
+// (the status it answered, or "other" for one this engine doesn't know): the
+// Cloud has no record of the call (unknown), has no stored value of it
+// (notStored), or sent none now and may send one as a merge later (deferred).
+// It does nothing for a miss whose call isn't recorded (opID 0).
+func RecordRemoteLookupAnswer(ctx context.Context, opID uint64, status string) {
+	if opID == 0 {
+		return
+	}
+	switch status {
+	case "unknown", "notStored", "deferred":
+	default:
+		status = "other"
+	}
+	// the op ID in the context opts the fact into recording, as the call was
+	wcprof.Fact(wcprof.ContextWithOpID(ctx, opID), opID, cacheFact(telemetryattrs.CacheMissRemoteLookupAttr)+".answer."+status, 0)
 }
 
 // attachHolder is the op and span holding a result's dependency attachment
@@ -403,7 +448,7 @@ func (s *mergeSteps) done(name string) {
 // or to the end of its last step when that is later, as an op of ctx's whose
 // ident counts its rows and the rows that install a record, and each step as
 // an op under it.
-func (s *mergeSteps) record(ctx context.Context, locked time.Time, held time.Duration, rows []*mergeRow) {
+func (s *mergeSteps) record(ctx context.Context, locked time.Time, held time.Duration, rows []*mergeRow, kept int) {
 	if s == nil {
 		return
 	}
@@ -418,7 +463,7 @@ func (s *mergeSteps) record(ctx context.Context, locked time.Time, held time.Dur
 		}
 	}
 	id := wcprof.RecordOpAt(ctx, wcprof.OpKindRemoteCache, "remotecache.merge.commit", wcprof.OpOpts{
-		Ident: fmt.Sprintf("rows=%d installs=%d", len(rows), installs),
+		Ident: fmt.Sprintf("rows=%d installs=%d", len(rows)+kept, installs),
 	}, locked, end, wcprof.OutcomeOK)
 	if id == 0 {
 		return
