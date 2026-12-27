@@ -358,6 +358,7 @@ func TestGitSparseTreeOnAnEngineServedAnothersAnswers(t *testing.T) {
 		_, exists, err = fs.Exists(b1, "mod/big.bin")
 		require.NoError(t, err)
 		require.True(t, exists, "a file only the full tree has is looked up there")
+<<<<<<< 4e25d00595622c73fafb522141e9a68631437ceb
 		require.Zero(t, serving.Tree.Reads.Load(), "no file of the sparse tree is read")
 		require.Zero(t, serving.Lists.Reads.Load(), "nor its lists")
 		require.True(t, dagql.HasPendingLazyComputation(sparse.Root), "the sparse tree is never evaluated")
@@ -367,11 +368,28 @@ func TestGitSparseTreeOnAnEngineServedAnothersAnswers(t *testing.T) {
 	// fullTree is whether a read came from the full tree.
 	fullTree := func(t *testing.T, got, full dagql.ObjectResult[*core.Directory]) {
 		t.Helper()
+=======
+		require.Zero(t, provider.Reads.Load(), "no chain of the sparse tree's is read")
+		require.True(t, dagql.HasPendingLazyComputation(root), "the sparse tree is never evaluated")
+
+		// Now the tree's content can't be had. The cache's answer sends the
+		// read of dagger.toml's contents to the sparse tree, and it has no
+		// answer for that read itself: the full tree serves it.
+		unavailable.Store(true)
+		data, err := fs.ReadFile(b1, "dagger.toml")
+		require.NoError(t, err)
+		require.Equal(t, "[modules.mod]\nsource = \"mod\"\n", string(data))
+		// And a read of the workspace's files, whose route needs the list:
+		// one a tree of its own would serve, and one this tree would.
+		got, _, err := gitSparseReadRoot(b1, b.dag, sparse, dagql.Result[*core.GitRef]{}, full, "", core.CopyFilter{Include: []string{"outside/y.txt"}}, false, false)
+		require.NoError(t, err)
+>>>>>>> d29e98cd6b4f
 		gotID, ok := dagql.CacheResultNumber(got)
 		require.True(t, ok)
 		fullID, ok := dagql.CacheResultNumber(full)
 		require.True(t, ok)
 		require.Equal(t, fullID, gotID, "the read comes from the full tree")
+<<<<<<< 4e25d00595622c73fafb522141e9a68631437ceb
 	}
 
 	t.Run("the files can't be had", func(t *testing.T) {
@@ -416,6 +434,15 @@ func TestGitSparseTreeOnAnEngineServedAnothersAnswers(t *testing.T) {
 			fullTree(t, got, full)
 		})
 	})
+=======
+		got, _, err = gitSparseReadRoot(b1, b.dag, sparse, dagql.Result[*core.GitRef]{}, full, "mod", core.CopyFilter{Include: []string{"dagger.json"}}, false, false)
+		require.NoError(t, err)
+		gotID, ok = dagql.CacheResultNumber(got)
+		require.True(t, ok)
+		require.Equal(t, fullID, gotID, "the planned read comes from the full tree")
+		return nil
+	}))
+>>>>>>> d29e98cd6b4f
 }
 
 // A read of a Git workspace's files that runs asks its sparse tree where it
