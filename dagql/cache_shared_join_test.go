@@ -447,7 +447,7 @@ func (f *cacheTestShare) classOf(req *CallRequest) eqClassID {
 	assert.Assert(f.t, len(id.inputs) > 0)
 	f.cache.egraphMu.Lock()
 	defer f.cache.egraphMu.Unlock()
-	return f.cache.findEqClassLocked(f.cache.egraphDigestToClass[id.inputs[0].String()])
+	return f.cache.classOfDigestLocked(id.inputs[0].String())
 }
 
 // A run found by a term that no longer stands for its inputs is not joined, and
@@ -463,10 +463,6 @@ func TestCacheCrossSessionRunTakesOverTheTermSlotOfAStaleRun(t *testing.T) {
 
 	f := newCacheTestShare(t, "xslot")
 	c := f.cache
-	// A union keeps the class of higher rank, and the first of two of one rank,
-	// so that the class the test joins away is the one it names second.
-	c.testRepairWholeClass = true
-
 	heavy := f.receiverOf("z", "xslot-heavy")
 	heavyClass := f.classOf(f.requestOn("z", heavy))
 
@@ -479,13 +475,10 @@ func TestCacheCrossSessionRunTakesOverTheTermSlotOfAStaleRun(t *testing.T) {
 	aRun := f.run("a")
 	assert.Assert(t, aRun != nil && aRun.sharedTerm != "")
 
-	// Join A's class into the other, and free it.
+	// Join A's class into the other, which frees its number.
 	c.egraphMu.Lock()
-	assert.Equal(t, c.egraphRanks[heavyClass], c.egraphRanks[aClass], "the two classes are of one rank")
-	root := c.mergeEqClassesLocked(f.ctx("a"), heavyClass, aClass)
-	c.freeEndedEqClassesLocked()
+	c.joinForTest(heavyClass, aClass)
 	c.egraphMu.Unlock()
-	assert.Equal(t, heavyClass, root, "the first class named survives")
 	c.egraphMu.RLock()
 	assert.Assert(t, c.termStaleLocked(aRun), "A's own term is no longer the one it is indexed under")
 	c.egraphMu.RUnlock()
@@ -495,22 +488,16 @@ func TestCacheCrossSessionRunTakesOverTheTermSlotOfAStaleRun(t *testing.T) {
 	var bContent string
 	for i := 0; bReq == nil; i++ {
 		assert.Assert(t, i < 8, "no input of B took the number of the freed class")
-		c.egraphMu.Lock()
-		c.freeEndedEqClassesLocked()
-		at := slices.Index(c.freeEqClassIDs, aClass)
-		assert.Assert(t, at >= 0, "the freed number is free")
-		c.freeEqClassIDs = append(slices.Delete(c.freeEqClassIDs, at, at+1), aClass)
-		c.egraphMu.Unlock()
 		content := fmt.Sprintf("xslot-content-b-%d", i)
 		req := f.requestOn("b", f.receiverNamed("b", fmt.Sprintf("b-%d", i), content))
 		if f.classOf(req) == aClass {
 			bReq, bContent = req, content
 		}
 	}
-	// The class of B's input outranks any class joined into it, so that C's input,
-	// which joins it by content below, does not give it another number.
+	// The class of B's input has more use than any joined into it, so that C's
+	// input, which joins it by content below, doesn't give it another number.
 	c.egraphMu.Lock()
-	c.egraphRanks[aClass]++
+	c.graph.PinClasses(slices.Repeat([]eqClassID{aClass}, 64))
 	c.egraphMu.Unlock()
 	bIdentity := requestIdentityOf(t, c, bReq)
 	assert.Equal(t, aRun.sharedTerm, c.probeSharedRun(f.ctx("b"), bIdentity).term, "B's term is the one A was indexed under")

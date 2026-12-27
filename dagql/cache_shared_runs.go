@@ -417,7 +417,8 @@ func (c *Cache) termStaleLocked(oc *ongoingCall) bool {
 // termJoinHoldsLocked reports whether the call's term is the run's, as both are
 // now. The caller holds the graph lock.
 func (c *Cache) termJoinHoldsLocked(req *CallRequest, id requestIdentity, oc *ongoingCall, nowUnix int64) bool {
-	if match := c.lookupMatchForDigestsLocked(id.recipe, req.ResultCall.ExtraDigests, nowUnix); match.candidates != nil && !match.candidates.Empty() {
+	// Whether a digest finds a result, for whichever session.
+	if match := c.lookupMatchForDigestsLocked("", id.recipe, req.ResultCall.ExtraDigests, nowUnix); match.hit != nil || len(match.passed) > 0 {
 		return false
 	}
 	classes, missing := c.termInputClassesLocked(id.inputs)
