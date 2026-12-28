@@ -76,6 +76,10 @@ type artifactViewState struct {
 // content: the currentWorkspace argument of a module function does. The receiver
 // still says where the result was made, and the module what code made it.
 //
+// What a module's function returned can have a content digest that names the call
+// too. That one says no more than the call does, and changes when a view wraps the
+// receiver, so it is no part of an origin (ResultCall.ContentAlone).
+//
 // A result can learn its content after a view has recorded it, so a bound root
 // is compared byRecipe, which that does not change.
 //
@@ -114,7 +118,7 @@ func (o *artifactViewOrigins) ofCall(ctx context.Context, frame *dagql.ResultCal
 		origin, err = o.ofRef(ctx, frame.Receiver, seen)
 	} else {
 		var content digest.Digest
-		if !o.byRecipe {
+		if !o.byRecipe && (frame.Module == nil || frame.IdentifiedByContentAlone()) {
 			content = frame.ContentDigest()
 		}
 		producer := &dagql.ResultCall{

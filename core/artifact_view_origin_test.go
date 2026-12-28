@@ -23,7 +23,8 @@ func TestArtifactViewOrigins(t *testing.T) {
 	server.dag = srv
 	ctx = engine.ContextWithClientMetadata(ContextWithQuery(dagql.ContextWithCache(ctx, cache), root), &engine.ClientMetadata{ClientID: "origin-client", SessionID: "origin-session"})
 
-	// content is the content digest the call's result declares, if any.
+	// content is the content digest the call's result declares, if any. That of a
+	// module's function is of the content alone.
 	contentCall := func(field, content string, changes ...func(*dagql.ResultCall)) dagql.AnyResult {
 		t.Helper()
 		value := dagql.String(field)
@@ -34,10 +35,14 @@ func TestArtifactViewOrigins(t *testing.T) {
 		var detached dagql.AnyResult
 		detached, err := dagql.NewResultForCall(value, frame)
 		require.NoError(t, err)
-		if content != "" {
+		switch {
+		case content == "":
+		case frame.Module != nil:
+			detached, err = detached.WithContentAloneAny(ctx, func(dagql.InputDigests) (digest.Digest, error) { return digest.FromString(content), nil })
+		default:
 			detached, err = detached.WithContentDigestAny(ctx, digest.FromString(content))
-			require.NoError(t, err)
 		}
+		require.NoError(t, err)
 		attached, err := cache.GetOrInitCall(ctx, "origin-session", srv, &dagql.CallRequest{ResultCall: frame}, dagql.ValueFunc(detached))
 		require.NoError(t, err)
 		return attached
@@ -209,4 +214,104 @@ func TestArtifactViewOrigins(t *testing.T) {
 			originOf(call("list", receiver(golang), argument(first))),
 			originOf(call("list", receiver(golang), argument(second))))
 	})
+}
+
+// The content digest of what a module's function returned is made of the content
+// alone, or of the call too (ModuleFunction.withReturnedContentDigest). Only the
+// first is part of an origin. The second changes when a view wraps the receiver, so
+// an origin that had it would hide from the view what it selected.
+func TestArtifactViewOriginsOfWhatAFunctionReturned(t *testing.T) {
+	t.Parallel()
+	r := newRebindFixture(t)
+	mod := r.moduleOf("holder", "one", map[string]bool{})
+	def := mod.Self().ObjectDefs[0].Self().AsObject.Value.Self()
+	object := func(name string, call *dagql.ResultCall) dagql.ObjectResult[*ModuleObject] {
+		t.Helper()
+		obj := &ModuleObject{Module: mod, TypeDef: def, Fields: map[string]any{"name": name}}
+		call.Type = dagql.NewResultCallType(obj.Type())
+		res, err := dagql.NewObjectResultForCall(obj, r.f.dag, call)
+		require.NoError(t, err)
+		return res
+	}
+	ref := func(result dagql.AnyResult) *dagql.ResultCallRef {
+		t.Helper()
+		return &dagql.ResultCallRef{ResultID: resultID(t, result)}
+	}
+	given := func(name string, value dagql.AnyResult) *dagql.ResultCallArg {
+		t.Helper()
+		return &dagql.ResultCallArg{Name: name, Value: &dagql.ResultCallLiteral{Kind: dagql.ResultCallLiteralKindResultRef, ResultRef: ref(value)}}
+	}
+	on := func(receiver dagql.AnyResult, field string, args ...*dagql.ResultCallArg) *dagql.ResultCall {
+		t.Helper()
+		return &dagql.ResultCall{
+			Kind: dagql.ResultCallKindField, Field: field, Receiver: ref(receiver), Args: args,
+			Module: &dagql.ResultCallModule{ResultRef: ref(mod), Name: "holder"},
+		}
+	}
+	plain := r.publish(object("left", &dagql.ResultCall{Kind: dagql.ResultCallKindSynthetic, SyntheticOp: "package"}))
+	scoped := r.publish(object("left", on(plain, artifactViewField)))
+	require.NotEqual(t, resultID(t, plain), resultID(t, scoped))
+
+	var origins artifactViewOrigins
+	// originOf also returns the recipe digest of what fn returned.
+	originOf := func(fn *ModuleFunction, value dagql.ObjectResult[*ModuleObject]) (origin, recipe string) {
+		t.Helper()
+		returned, err := fn.withReturnedContentDigest(r.ctx, value)
+		require.NoError(t, err)
+		frame, err := returned.ResultCall()
+		require.NoError(t, err)
+		require.NotEmpty(t, frame.ContentDigest())
+		dig, err := returned.RecipeDigest(r.ctx)
+		require.NoError(t, err)
+		origin, err = origins.of(r.ctx, returned)
+		require.NoError(t, err)
+		return origin, dig.String()
+	}
+
+	t.Run("by its call too", func(t *testing.T) {
+		fn := r.hook(mod).fn
+		require.False(t, fn.hasWorkspaceArgs())
+		origin, recipe := originOf(fn, object("Foo", on(plain, "tests")))
+		same, wrapped := originOf(fn, object("Foo", on(scoped, "tests")))
+		require.NotEqual(t, recipe, wrapped)
+		require.Equal(t, origin, same)
+		other, _ := originOf(fn, object("Foo", on(plain, "others")))
+		require.NotEqual(t, origin, other)
+	})
+
+	takesWorkspace := r.hook(mod).fn
+	takesWorkspace.metadata = &Function{Args: dagql.ObjectResultArray[*FunctionArg]{
+		newTypeDefDetachedResult(t, r.f.dag, "origin-ws-arg", &FunctionArg{
+			Name: "ws",
+			TypeDef: newTypeDefDetachedResult(t, r.f.dag, "origin-ws-type", (&TypeDef{}).WithObject(
+				newTypeDefDetachedResult(t, r.f.dag, "origin-ws-def", &ObjectTypeDef{Name: workspaceTypeName}))),
+		}),
+	}}
+	require.True(t, takesWorkspace.hasWorkspaceArgs())
+	null := &dagql.ResultCallArg{Name: "ws", Value: &dagql.ResultCallLiteral{Kind: dagql.ResultCallLiteralKindNull}}
+	for _, tc := range []struct {
+		name string
+		// returned is what the function returns in a session of its own.
+		returned func(name string, receiver dagql.AnyResult) dagql.ObjectResult[*ModuleObject]
+	}{
+		{"by its content alone", func(name string, receiver dagql.AnyResult) dagql.ObjectResult[*ModuleObject] {
+			return object(name, on(receiver, "tests", given("ws", r.workspace())))
+		}},
+		// The object keeps the call of the helper, which was given no workspace.
+		{"by its content alone, from a helper", func(name string, receiver dagql.AnyResult) dagql.ObjectResult[*ModuleObject] {
+			return r.publish(object(name, on(receiver, "make", given("source", r.published(mod)))))
+		}},
+		{"by its content alone, with null for the workspace", func(name string, receiver dagql.AnyResult) dagql.ObjectResult[*ModuleObject] {
+			return object(name, on(receiver, "tests", null, given("source", r.published(mod))))
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			origin, first := originOf(takesWorkspace, tc.returned("Foo", plain))
+			same, second := originOf(takesWorkspace, tc.returned("Foo", scoped))
+			require.NotEqual(t, first, second)
+			require.Equal(t, origin, same)
+			other, _ := originOf(takesWorkspace, tc.returned("Bar", plain))
+			require.NotEqual(t, origin, other)
+		})
+	}
 }
