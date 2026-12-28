@@ -282,8 +282,8 @@ func (c *Cache) sessionHoldsAll(sessionID string, required *set.TreeSet[SessionR
 // take a key keeps it while it takes joins, and a run that finds its key taken
 // stays the session's own. A run takes over a slot from a run that no longer
 // takes joins: for a term slot, a run the call's join checks found stale
-// (stale), if the slot still holds it, and for either slot, a run whose
-// producer's session is closing. callsMu must be held.
+// (stale), if the slot still holds it, and for either slot, a run that is its
+// session's alone (sessionsAloneLocked). callsMu must be held.
 func (c *Cache) indexSharedRunLocked(oc *ongoingCall, id requestIdentity, probe sharedRunProbe, stale []*ongoingCall) {
 	oc.sharedRecipe = id.key
 	oc.sharedTerm = probe.term
@@ -295,11 +295,11 @@ func (c *Cache) indexSharedRunLocked(oc *ongoingCall, id requestIdentity, probe 
 	if c.sharedRunsByTerm == nil {
 		c.sharedRunsByTerm = make(map[string]*ongoingCall)
 	}
-	if holder, taken := c.sharedRunsByRecipe[id.key]; !taken || holder.clientScopeLease.SessionClosing() {
+	if holder, taken := c.sharedRunsByRecipe[id.key]; !taken || c.sessionsAloneLocked(holder) {
 		c.sharedRunsByRecipe[id.key] = oc
 	}
 	if probe.term != "" {
-		if holder, taken := c.sharedRunsByTerm[probe.term]; !taken || slices.Contains(stale, holder) || holder.clientScopeLease.SessionClosing() {
+		if holder, taken := c.sharedRunsByTerm[probe.term]; !taken || slices.Contains(stale, holder) || c.sessionsAloneLocked(holder) {
 			c.sharedRunsByTerm[probe.term] = oc
 		}
 	}
@@ -316,24 +316,31 @@ func (c *Cache) unindexSharedRunLocked(oc *ongoingCall) {
 	}
 }
 
+// sessionsAloneLocked reports whether oc, a run of a call that takes callers of
+// other sessions, takes no more of them. Its producer's session is closing: the
+// work that needs that session stops, so a call that joined the run would wait
+// for one that is likely to end in a failure. Or the session was tainted since
+// the run started, and what it makes is its own (cache_mixed_run.go). Callers
+// that joined before keep waiting. callsMu must be held.
+func (c *Cache) sessionsAloneLocked(oc *ongoingCall) bool {
+	return oc.clientScopeLease.SessionClosing() || c.sessionTainted(oc.producerSession)
+}
+
 // sharedRunIndexedLocked reports whether oc is findable in either index of
-// shared runs, and takes joins: a run whose producer's session is closing stays
-// in the indexes until a live run takes its slot or it ends, but takes none.
-// callsMu must be held.
+// shared runs, and takes joins: a run that is its session's alone stays in the
+// indexes until another run takes its slot or it ends, but takes none. callsMu
+// must be held.
 func (c *Cache) sharedRunIndexedLocked(oc *ongoingCall) bool {
-	return oc.sharedRecipe != "" && !oc.clientScopeLease.SessionClosing() &&
+	return oc.sharedRecipe != "" && !c.sessionsAloneLocked(oc) &&
 		(c.sharedRunsByRecipe[oc.sharedRecipe] == oc || oc.sharedTerm != "" && c.sharedRunsByTerm[oc.sharedTerm] == oc)
 }
 
 // sharedCandidatesLocked returns the shared runs of other sessions that a call
-// of the session may join, the one with its recipe digest first. A run whose
-// producer's session is closing takes no more joins: the work that needs that
-// session stops, so a call that joined it would wait for a run that is likely
-// to end in a failure. Callers that joined before keep waiting. callsMu must be
-// held.
+// of the session may join, the one with its recipe digest first. callsMu must
+// be held.
 func (c *Cache) sharedCandidatesLocked(sessionID string, recipe digest.Digest, term string) []sharedCandidate {
 	usable := func(oc *ongoingCall) bool {
-		return oc != nil && !oc.joinClosed && oc.producerSession != sessionID && !oc.clientScopeLease.SessionClosing()
+		return oc != nil && !oc.joinClosed && oc.producerSession != sessionID && !c.sessionsAloneLocked(oc)
 	}
 	var cands []sharedCandidate
 	byRecipe := c.sharedRunsByRecipe[recipe]
@@ -354,7 +361,7 @@ func (c *Cache) sharedCandidatesLocked(sessionID string, recipe digest.Digest, t
 // still one the call may join. callsMu must be held.
 func (c *Cache) sharedCandidateUsableLocked(sessionID string, cand *sharedCandidate, recipe digest.Digest, term string) bool {
 	oc := cand.oc
-	if oc.joinClosed || oc.producerSession == sessionID {
+	if oc.joinClosed || oc.producerSession == sessionID || c.sessionsAloneLocked(oc) {
 		return false
 	}
 	if cand.byTerm {
