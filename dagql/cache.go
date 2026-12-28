@@ -3615,7 +3615,13 @@ type Cache struct {
 }
 
 type callConcurrencyKeys struct {
-	callKey        string
+	callKey string
+	// recipe is the call's recipe digest, where that isn't its key. So calls of
+	// one session share a run only if they were asked for in the same way too. A
+	// run's output goes to the client that made it, and only a caller of another
+	// session gets a copy (RunTelemetry): two clients of a session that each
+	// loaded a module would get one's run, and one would not see why it failed.
+	recipe         string
 	concurrencyKey string
 	// session names the session of a run that only that session's callers join:
 	// the run a foreign waiter makes when it runs its call itself. It is empty
@@ -8321,6 +8327,9 @@ func (c *Cache) getOrInitCallInner(
 	callConcKeys := callConcurrencyKeys{
 		callKey:        callKey,
 		concurrencyKey: req.ConcurrencyKey,
+	}
+	if callDigest != requestKey {
+		callConcKeys.recipe = callDigest.String()
 	}
 	if req.ReadVerifyNoExec && req.ReadMetadata.PlanHook != nil && req.ConcurrencyKey != "" {
 		// A call that is asked to be answered from the cache alone fails when
