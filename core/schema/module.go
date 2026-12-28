@@ -3618,5 +3618,5 @@ func (s *moduleSchema) moduleImplementationScoped(
 	if err != nil {
 		return inst, err
 	}
-	return inst.WithContentDigest(ctx, scopedDigest)
+	return inst.WithContentDigest(ctx, scopedDigest, call.ExtraDigestLabelLookupOnly)
 }

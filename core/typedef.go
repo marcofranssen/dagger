@@ -2571,6 +2571,10 @@ type FunctionCall struct {
 	// copies, like returnState.
 	ownerSecretRead *atomic.Bool
 
+	// overMixedRun records that a call the function's code made computed over
+	// a mixed run (NoteCallOverMixedRun). Engine-side only; shared by copies.
+	overMixedRun *atomic.Bool
+
 	// prompted records that the call, or a call it made, asked the user a
 	// question (see MarkPrompted). Engine-side only; shared by copies.
 	prompted *promptedMark
@@ -3004,8 +3008,15 @@ func (fnCall *FunctionCall) APIView() *FunctionCall {
 func newFunctionCall(fnCall FunctionCall) *FunctionCall {
 	fnCall.returnState = &functionCallReturnState{}
 	fnCall.ownerSecretRead = &atomic.Bool{}
+	fnCall.overMixedRun = &atomic.Bool{}
 	fnCall.prompted = &promptedMark{}
 	return &fnCall
+}
+
+// OverMixedRun reports whether a call the function's code made computed over a
+// mixed run (NoteCallOverMixedRun).
+func (fnCall *FunctionCall) OverMixedRun() bool {
+	return fnCall != nil && fnCall.overMixedRun != nil && fnCall.overMixedRun.Load()
 }
 
 // functionCallBorrowed holds what a call's work used that may hold

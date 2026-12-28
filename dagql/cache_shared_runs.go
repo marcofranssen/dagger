@@ -57,7 +57,10 @@ const (
 
 // requestIdentity is what a call's cache lookup derived from its request.
 type requestIdentity struct {
-	key       digest.Digest // the call's K
+	// key is the call's K, and ownKey its key over the names its inputs were
+	// made with, where it has one (callKeys).
+	key       digest.Digest
+	ownKey    digest.Digest
 	self      digest.Digest
 	inputs    []digest.Digest
 	inputRefs []ResultCallStructuralInputRef
@@ -398,7 +401,7 @@ func (c *Cache) confirmSharedCandidates(ctx context.Context, sessionID string, r
 		if !c.sessionHoldsAll(sessionID, c.requiredByRunLocked(oc, borrowed)) {
 			continue
 		}
-		if cand.byTerm && !c.termJoinHoldsLocked(req, id, oc, nowUnix) {
+		if cand.byTerm && !c.termJoinHoldsLocked(sessionID, req, id, oc, nowUnix) {
 			continue
 		}
 		return cand, stale
@@ -416,7 +419,10 @@ func (c *Cache) termStaleLocked(oc *ongoingCall) bool {
 
 // termJoinHoldsLocked reports whether the call's term is the run's, as both are
 // now. The caller holds the graph lock.
-func (c *Cache) termJoinHoldsLocked(req *CallRequest, id requestIdentity, oc *ongoingCall, nowUnix int64) bool {
+func (c *Cache) termJoinHoldsLocked(sessionID string, req *CallRequest, id requestIdentity, oc *ongoingCall, nowUnix int64) bool {
+	if _, byOwnKey := c.lookupMatchByOwnKeyLocked(sessionID, id.ownKey, nowUnix); byOwnKey {
+		return false
+	}
 	// Whether a digest finds a result, for whichever session.
 	if match := c.lookupMatchForDigestsLocked("", id.key, req.ResultCall.ExtraDigests, nowUnix); match.hit != nil || len(match.passed) > 0 {
 		return false
@@ -629,7 +635,7 @@ func (c *Cache) decideForeignWaiters(ctx context.Context, oc *ongoingCall, waite
 		if c.testBeforeForeignDecision != nil {
 			c.testBeforeForeignDecision(fw.sessionID)
 		}
-		hit, found, err := c.selectAndClaim(ctx, fw.sessionID, fw.req, fw.identity.key, fw.identity.self, fw.identity.inputs, fw.identity.inputRefs, nil, nil)
+		hit, found, err := c.selectAndClaim(ctx, fw.sessionID, fw.req, fw.identity.key, fw.identity.ownKey, fw.identity.self, fw.identity.inputs, fw.identity.inputRefs, nil, nil)
 		switch {
 		case err != nil:
 			fw.decision = foreignDecision{err: err}
@@ -736,9 +742,6 @@ func (c *Cache) finishForeignWait(ctx context.Context, sessionID string, resolve
 			ev.AdoptedRemote = oc.adoptedRemote
 			ev.AdoptedMergedAtUnixNano = oc.adoptedMergedAt
 			ev.AdoptedMergedRoute = oc.adoptedRoute
-			ev.KeptOverRemote = oc.keptOverRemote
-			ev.KeptOverRemoteMergedAtUnixNano = oc.keptOverRemoteMergedAt
-			ev.KeptOverRemoteMergedRoute = oc.keptOverRemoteRoute
 			// What the shared call came to of the reads of its function is the
 			// waiter's too, not the cost of the work, which is the caller's that
 			// did it.

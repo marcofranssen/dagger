@@ -2064,7 +2064,7 @@ func (*Container) DecodePersistedObject(ctx context.Context, dec *dagql.PersistD
 		if _, err := mapContainerTransferParts(dagql.PersistedPayloadVisit{SnapshotLinks: links}, envelope); err != nil {
 			return nil, err
 		}
-		container.acquiredOutput.Store(&containerAcquiredOutput{Payload: envelope, Links: dagql.ClonePersistedSnapshotLinks(links), Revision: 1})
+		container.acquiredOutput.Store(&containerAcquiredOutput{Payload: envelope, Links: dagql.ClonePersistedSnapshotLinks(links), Revision: 1, call: dec.Call()})
 		for part, descriptor := range envelope.Parts {
 			if descriptor.Kind == containerPartAbsent {
 				container.setAbsentTransferPart(part)
@@ -7506,13 +7506,14 @@ func (container *Container) Publish(
 	return withDig.String(), nil
 }
 
-func (container *Container) Manifest(
+// ContainerManifest is the manifest of ctr's image.
+func ContainerManifest(
 	ctx context.Context,
-	containerDigest digest.Digest,
+	ctr dagql.ObjectResult[*Container],
 	forcedCompression ImageLayerCompression,
 	mediaTypes ImageMediaTypes,
 ) (f *File, rerr error) {
-	image, err := container.prepareContainerImage(ctx, containerDigest, forcedCompression, mediaTypes)
+	image, err := prepareContainerImage(ctx, ctr, forcedCompression, mediaTypes)
 	if err != nil {
 		return nil, err
 	}
@@ -7520,13 +7521,36 @@ func (container *Container) Manifest(
 	return containerImageBlobFile(ctx, image.Manifest(), "manifest.json")
 }
 
-func (container *Container) prepareContainerImage(
+// preparedImageKey keys the image prepareContainerImage makes of ctr for the
+// session. It counts ctr by its value: two runs of one call can hold other
+// files, and each has its own image.
+func preparedImageKey(
 	ctx context.Context,
-	containerDigest digest.Digest,
+	sessionID string,
+	ctr dagql.AnyResult,
+	forcedCompression ImageLayerCompression,
+	mediaTypes ImageMediaTypes,
+) (string, error) {
+	value, err := dagql.ValueDigest(ctx, ctr)
+	if err != nil {
+		return "", fmt.Errorf("container value digest: %w", err)
+	}
+	return hashutil.HashStrings(
+		"prepare-container-image",
+		sessionID,
+		value.String(),
+		string(forcedCompression),
+		string(mediaTypes),
+	).String(), nil
+}
+
+func prepareContainerImage(
+	ctx context.Context,
+	ctr dagql.ObjectResult[*Container],
 	forcedCompression ImageLayerCompression,
 	mediaTypes ImageMediaTypes,
 ) (*engineutil.PreparedContainerImage, error) {
-	variants := filterEmptyContainers([]*Container{container})
+	variants := filterEmptyContainers([]*Container{ctr.Self()})
 	inputByPlatform, err := getVariantRefs(ctx, variants)
 	if err != nil {
 		return nil, err
@@ -7550,13 +7574,10 @@ func (container *Container) prepareContainerImage(
 	if err != nil {
 		return nil, fmt.Errorf("prepare container image session metadata: %w", err)
 	}
-	cacheKey := hashutil.HashStrings(
-		"prepare-container-image",
-		clientMetadata.SessionID,
-		containerDigest.String(),
-		string(forcedCompression),
-		string(mediaTypes),
-	).String()
+	cacheKey, err := preparedImageKey(ctx, clientMetadata.SessionID, ctr, forcedCompression, mediaTypes)
+	if err != nil {
+		return nil, err
+	}
 	cacheRes, err := cache.GetOrInitArbitrary(ctx, clientMetadata.SessionID, cacheKey, func(ctx context.Context) (any, error) {
 		return bk.PrepareContainerImage(ctx, inputByPlatform, useOCIMediaTypes(mediaTypes), string(forcedCompression))
 	})
@@ -7571,14 +7592,15 @@ func (container *Container) prepareContainerImage(
 	return image, nil
 }
 
-func (container *Container) Layer(
+// ContainerLayer is the blob id of ctr's image.
+func ContainerLayer(
 	ctx context.Context,
-	containerDigest digest.Digest,
+	ctr dagql.ObjectResult[*Container],
 	forcedCompression ImageLayerCompression,
 	mediaTypes ImageMediaTypes,
 	id string,
 ) (f *File, rerr error) {
-	image, err := container.prepareContainerImage(ctx, containerDigest, forcedCompression, mediaTypes)
+	image, err := prepareContainerImage(ctx, ctr, forcedCompression, mediaTypes)
 	if err != nil {
 		return nil, err
 	}
