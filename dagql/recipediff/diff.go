@@ -151,8 +151,10 @@ func NewWalker(src Source) *Walker {
 // lazy, whose content may not be read. All other pairs are walked: the
 // receivers, arguments, implicit inputs and modules of their calls are
 // compared, and where one of those differs, the difference is looked for
-// inside it. What differs in the call itself, such as a plain value, its type,
-// its view or its list index, is reported as well: each is a cause of its own.
+// inside it. A module whose code a call runs is compared by its implementation,
+// and is the difference where that differs. What differs in the call itself,
+// such as a plain value, its type, its view or its list index, is reported as
+// well: each is a cause of its own.
 func (w *Walker) Compare(a, b uint64) (*Diff, error) {
 	na, err := w.resolve(&dagql.ResultCallRef{ResultID: a})
 	if err != nil {
@@ -463,7 +465,7 @@ func (n *frameDiff) compareModules(fa, fb *dagql.ResultCall) error {
 		ra, rb := fa.Module.ResultRef, fb.Module.ResultRef
 		switch {
 		case ra != nil && rb != nil:
-			return n.compareRef("module", ra, rb)
+			return n.compareCode("module", ra, rb)
 		case ra != nil || rb != nil:
 			// One side's module was loaded, and the other's was not.
 			n.differsCall(moduleCall(fa.Module), moduleCall(fb.Module))
@@ -523,6 +525,39 @@ func (n *frameDiff) compareRef(via string, ra, rb *dagql.ResultCallRef) error {
 	return nil
 }
 
+// compareCode compares two modules whose code the calls n is about run: the
+// modules the calls are made in, or an argument that is one. A call's key takes
+// such a module by its implementation digest where it has one, so that alone
+// says whether the two differ. The cache keeps two loads of one module apart
+// (call.ExtraDigestLabelLookupOnly), and they are still no difference; and where
+// the implementations differ, what made the modules is not looked into.
+func (n *frameDiff) compareCode(via string, ra, rb *dagql.ResultCallRef) error {
+	a, err := n.w.resolve(ra)
+	if err != nil {
+		return err
+	}
+	b, err := n.w.resolve(rb)
+	if err != nil {
+		return err
+	}
+	codeA, codeB := a.frame.ContentDigest(), b.frame.ContentDigest()
+	switch {
+	case codeA == "" || codeB == "":
+		return n.compareRef(via, ra, rb)
+	case codeA == codeB:
+		n.equivalentInputs = n.equivalentInputs || a.nodeKey != b.nodeKey
+		return nil
+	}
+	name, err := n.w.name(a.frame)
+	if err != nil {
+		return err
+	}
+	var differ differences
+	differ.add(n.w.objects(a, b, ""))
+	n.found.addUnder(step{Step: Step{Call: name, Via: via, Module: moduleName(a.frame)}}, differ)
+	return nil
+}
+
 func (n *frameDiff) compareArgs(as, bs []*dagql.ResultCallArg, prefix, edge string) error {
 	byName := make(map[string]*dagql.ResultCallArg, len(bs))
 	for _, b := range bs {
@@ -534,6 +569,12 @@ func (n *frameDiff) compareArgs(as, bs []*dagql.ResultCallArg, prefix, edge stri
 		b, ok := byName[a.Name]
 		if !ok {
 			n.differsValue(prefix+a.Name, literalKind(a.Value), "absent")
+			continue
+		}
+		if a.Code && b.Code {
+			if err := n.compareCode(edge+strconv.Quote(prefix+a.Name), a.Value.ResultRef, b.Value.ResultRef); err != nil {
+				return err
+			}
 			continue
 		}
 		if err := n.compareLiterals(a.Value, b.Value, prefix+a.Name, edge); err != nil {
