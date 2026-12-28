@@ -501,7 +501,7 @@ func TestCacheCrossSessionRunTakesOverTheTermSlotOfAStaleRun(t *testing.T) {
 	c.egraphMu.Unlock()
 	bIdentity := requestIdentityOf(t, c, bReq)
 	assert.Equal(t, aRun.sharedTerm, c.probeSharedRun(f.ctx("b"), bIdentity).term, "B's term is the one A was indexed under")
-	_, ok, err := c.lookupCacheForDigests(f.ctx("b"), "b", noopTypeResolver{}, bIdentity.recipe, bReq.ExtraDigests)
+	_, ok, err := c.lookupCacheForDigests(f.ctx("b"), "b", noopTypeResolver{}, bIdentity.key, bReq.ExtraDigests)
 	assert.NilError(t, err)
 	assert.Assert(t, !ok, "B's own digests find no entry, A's included")
 
@@ -576,17 +576,17 @@ func TestCacheCrossSessionRunKeepsItsTermSlotWhenACallCannotUseIt(t *testing.T) 
 // requestIdentityOf derives what a lookup derives from the request.
 func requestIdentityOf(t *testing.T, c *Cache, req *CallRequest) requestIdentity {
 	t.Helper()
-	recipe, err := req.deriveRecipeDigest(c)
+	key, err := c.callKey(req.ResultCall)
 	assert.NilError(t, err)
 	self, refs, err := req.selfDigestAndInputRefs(c)
 	assert.NilError(t, err)
 	inputs := make([]digest.Digest, 0, len(refs))
 	for _, ref := range refs {
-		dig, err := ref.inputDigest(c)
+		dig, err := ref.inputValue(c)
 		assert.NilError(t, err)
 		inputs = append(inputs, dig)
 	}
-	return requestIdentity{recipe: recipe, self: self, inputs: inputs, inputRefs: refs}
+	return requestIdentity{key: key, self: self, inputs: inputs, inputRefs: refs}
 }
 
 // A call whose session lacks a session resource that a run's input needs does

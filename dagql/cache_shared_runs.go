@@ -57,7 +57,7 @@ const (
 
 // requestIdentity is what a call's cache lookup derived from its request.
 type requestIdentity struct {
-	recipe    digest.Digest
+	key       digest.Digest // the call's K
 	self      digest.Digest
 	inputs    []digest.Digest
 	inputRefs []ResultCallStructuralInputRef
@@ -282,7 +282,7 @@ func (c *Cache) sessionHoldsAll(sessionID string, required *set.TreeSet[SessionR
 // (stale), if the slot still holds it, and for either slot, a run whose
 // producer's session is closing. callsMu must be held.
 func (c *Cache) indexSharedRunLocked(oc *ongoingCall, id requestIdentity, probe sharedRunProbe, stale []*ongoingCall) {
-	oc.sharedRecipe = id.recipe
+	oc.sharedRecipe = id.key
 	oc.sharedTerm = probe.term
 	oc.termSelf = id.self
 	oc.termInputs = id.inputs
@@ -292,8 +292,8 @@ func (c *Cache) indexSharedRunLocked(oc *ongoingCall, id requestIdentity, probe 
 	if c.sharedRunsByTerm == nil {
 		c.sharedRunsByTerm = make(map[string]*ongoingCall)
 	}
-	if holder, taken := c.sharedRunsByRecipe[id.recipe]; !taken || holder.clientScopeLease.SessionClosing() {
-		c.sharedRunsByRecipe[id.recipe] = oc
+	if holder, taken := c.sharedRunsByRecipe[id.key]; !taken || holder.clientScopeLease.SessionClosing() {
+		c.sharedRunsByRecipe[id.key] = oc
 	}
 	if probe.term != "" {
 		if holder, taken := c.sharedRunsByTerm[probe.term]; !taken || slices.Contains(stale, holder) || holder.clientScopeLease.SessionClosing() {
@@ -418,7 +418,7 @@ func (c *Cache) termStaleLocked(oc *ongoingCall) bool {
 // now. The caller holds the graph lock.
 func (c *Cache) termJoinHoldsLocked(req *CallRequest, id requestIdentity, oc *ongoingCall, nowUnix int64) bool {
 	// Whether a digest finds a result, for whichever session.
-	if match := c.lookupMatchForDigestsLocked("", id.recipe, req.ResultCall.ExtraDigests, nowUnix); match.hit != nil || len(match.passed) > 0 {
+	if match := c.lookupMatchForDigestsLocked("", id.key, req.ResultCall.ExtraDigests, nowUnix); match.hit != nil || len(match.passed) > 0 {
 		return false
 	}
 	classes, missing := c.termInputClassesLocked(id.inputs)
@@ -629,7 +629,7 @@ func (c *Cache) decideForeignWaiters(ctx context.Context, oc *ongoingCall, waite
 		if c.testBeforeForeignDecision != nil {
 			c.testBeforeForeignDecision(fw.sessionID)
 		}
-		hit, found, err := c.selectAndClaim(ctx, fw.sessionID, fw.req, fw.identity.recipe, fw.identity.self, fw.identity.inputs, fw.identity.inputRefs, nil, nil)
+		hit, found, err := c.selectAndClaim(ctx, fw.sessionID, fw.req, fw.identity.key, fw.identity.self, fw.identity.inputs, fw.identity.inputRefs, nil, nil)
 		switch {
 		case err != nil:
 			fw.decision = foreignDecision{err: err}
